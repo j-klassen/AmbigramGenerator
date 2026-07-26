@@ -80,10 +80,11 @@ function setWord(key, word) {
             continue
         }
         if (letterData[word[i]]) {
-            //Set initial values for each letter
+            //Set initial values for each letter.
+            //Always one profile, i.e. the whole letter - see alignWords
             construction[key].push({
                 letter: word[i],
-                profiles: letterData[word[i]].max,
+                profiles: 1,
                 width: letterData[word[i]].width,
                 pos: pos
             })
@@ -94,33 +95,32 @@ function setWord(key, word) {
     construction[key + "Width"] = pos - 3
 }
 
-//Reduces the number of profiles being used
-function simplify(key, override=false) {
-    //Choose the largest nuber of profiles first
-    var target = 3
-    //Repeat until we cannot reduce further
-    while (target > 1) {
-        //Find next most complex target
-        for (var i in construction[key]) {
-            //Reduce by one by default, or down to one for 
-            if (construction[key][i].profiles == target &&
-                (construction[key][i].profiles == letterData[construction[key][i].letter].max || override)) {
-                construction[key][i].profiles--
-                return true
-            }
-        }
-        target--
+//Repeats letters as evenly as possible until the list is the requested length.
+//Copies keep the position of the letter they came from, so they stack in the same slot.
+function spreadTo(list, length) {
+    var out = []
+    for (var i = 0; i < length; i++) {
+        out.push(Object.assign({}, list[Math.floor(i * list.length / length)]))
     }
-    return false
+    return out
 }
 
-//Sum the number of profiles being targetted for a key
-function sumScore(key) {
-    var toReturn = 0
-    for (var i in construction[key]) {
-        toReturn += construction[key][i].profiles
+//Pairs the two words up letter for letter, repeating letters if one word is shorter.
+//Each pair becomes one solid: the whole first letter intersected with the whole last one.
+//
+//The split-profile artwork in letters/ is deliberately not used. A profile is the letter
+//minus a notch, so intersecting profile P of a letter with profile P of its mask can only
+//ever carve material out of the whole-letter intersection - measured at around 20% of the
+//solid, in slits deep enough to see straight through. Splitting only earns its keep when a
+//letter has to be shared between several letters of the other word, and pairing them off
+//one for one means that never happens.
+function alignWords() {
+    if (!construction.first.length || !construction.last.length) {
+        return
     }
-    return toReturn
+    var length = Math.max(construction.first.length, construction.last.length)
+    construction.first = spreadTo(construction.first, length)
+    construction.last = spreadTo(construction.last, length)
 }
 
 //Do the actual generating
@@ -143,69 +143,12 @@ async function doGenerate() {
     setWord("last", last)
     setCameraIso()
 
-    //If the first is too complex, simplify it
-    var override = false
-    while (sumScore("first") > sumScore("last")) {
-        if (!simplify("first", override)) {
-            if (override || $("#minimize:checked").length > 0) {
-                break
-            }
-            if (confirm("The first word is too complex!\nThe generation can continue, but the result may look kinda lame.")) {
-                override = true
-            } else {
-                return
-            }
-        }
-    }
-    //If the second is too complex, simplify it.
-    while (sumScore("first") < sumScore("last")) {
-        if (!simplify("last", override)) {
-            if (override || $("#minimize:checked").length > 0) {
-                break
-            }
-            if (confirm("The second word is too complex!\nThe generation can continue, but the result may look kinda lame.")) {
-                override = true
-            } else {
-                return
-            }
-        }
-    }
+    //Match the words up letter for letter
+    alignWords()
 
-    //Print profile number
-    console.log(`Sum of first profiles: ${sumScore("first")}`)
-    console.log(`Sum of last profiles: ${sumScore("last")}`)
-
-    //Duplicate if there is no solution
-    if (sumScore("first") < sumScore("last") && $("#minimize:checked").length == 0) {
-        var i = 0
-        while (sumScore("first") < sumScore("last")) {
-            var toAdd = {}
-            toAdd = Object.assign(toAdd, construction.first[i])
-            construction.first.push(toAdd)
-            i++
-        }
-        i = construction.first.length
-        while (sumScore("first") > sumScore("last")) {
-            i--
-            construction.first[i].profiles--
-        }
-    }
-
-    //Same as above but for the other profile
-    if (sumScore("first") > sumScore("last") && $("#minimize:checked").length == 0) {
-        var i = 0
-        while (sumScore("first") > sumScore("last")) {
-            var toAdd = {}
-            toAdd = Object.assign(toAdd, construction.last[i])
-            construction.last.push(toAdd)
-            i++
-        }
-        i = construction.last.length
-        while (sumScore("first") < sumScore("last")) {
-            i--
-            construction.last[i].profiles--
-        }
-    }
+    //Print the pairing, one solid per line
+    console.log(construction.first.map((f, i) =>
+        `${f.letter} x ${construction.last[i].letter}`).join(", "))
 
     //Call worker
     if (worker) {
@@ -252,59 +195,13 @@ async function doGenerate() {
         }
     }
 
-    //Do whatever minimization step is necessary
-    if ($("#minimize:checked").length > 0) {
-        for (let i in construction.first) {
-            construction.first[i].profiles = 1
-        }
-        for (let i in construction.last) {
-            construction.last[i].profiles = 1
-        }
-        //Figure out how many first profiles there should be for each last profile
-        let slope = sumScore("first") / sumScore("last")
-        //Iterate through each Last profile, and as needed, add Last profiles or First profiles
-        //X represents the number of Last faces which have been "consumed"
-        let x = 0
-        //Y represents the number of First faces which have been "consumed"
-        let y = 0
-        //idealY represents the number of First faces which SHOULD have been "consumed"
-        let idealY = 0
-        let end = sumScore("last")
-        for (let t = 0; t < end; t++) {
-            //Consume an X
-            x++
-            //Increment Y
-            idealY += slope
-            //Figure out how close we can get with real Y, which is always an integer
-            let rounded = Math.round(idealY - 0.00000001) //Force to round .5 to 0
-            //If we consumed an X without consuming a Y, we need to add a First face and try again
-            if (rounded - y == 0) {
-                construction.first.splice(y, 0, construction.first[y])
-                x--
-                t--
-            }
-            //If we consumed at least one Y, consume the next First face
-            if (rounded - y >= 1) {
-                y++
-            }
-            //If we consumed multiple Ys, we need to add those extra Ys
-            if (rounded - y >= 1) {
-                for (let i = 0; i < rounded - y; i++) {
-                    construction.last.splice(y - 1, 0, construction.last[y - 1])
-                }
-                y = rounded
-            }
-        }
-    }
-
     console.log(construction)
 
     //Send initial values
     worker.postMessage([construction,
         $("#base:checked").length > 0,
         $("#quality:checked").length > 0,
-        $("#union:checked").length > 0,
-        $("#minimize:checked").length > 0])
+        $("#union:checked").length > 0])
 }
 
 //Download STL file
